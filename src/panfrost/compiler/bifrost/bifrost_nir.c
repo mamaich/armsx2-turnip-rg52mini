@@ -16,6 +16,9 @@
 #include "valhall/valhall.h"
 #include "bi_debug.h"
 #include "bi_quirks.h"
+#include "util/os_time.h"
+#include <stdio.h>
+#include <stdlib.h>
 #include "bifrost_compile.h"
 #include "bifrost_nir.h"
 #include "compiler.h"
@@ -501,13 +504,45 @@ bi_opt_loop_flag_phis(nir_shader *nir)
    return progress;
 }
 
+/*
+ * The most rounds of the loop below at each of its call sites, 0 for no
+ * cap. Before and after lowering the shader has not settled yet, and later
+ * passes clean up what another round would: on the 300 stages Super Mario
+ * 3D Land compiles on its first start under Azahar (Mali-G52), capping
+ * those two loops at 2 rounds and 1 (as MaliDS does) cut the CPU time of
+ * the loops by a third, the whole preload by about a tenth, and changed the
+ * estimated cycles by 0.01 %. The late loop is not capped: one round there
+ * cost 0.87 % of the cycles, a vertex shader going from 66 to 90; two
+ * rounds saved a tenth of its rounds.
+ *
+ * For measuring: BI_LOOP_CAP=<pre>,<post>,<late> sets the caps (0 for none,
+ * a missing one keeps its default), BI_LOOP_LOG=1 logs the site, the rounds
+ * and the time of every call.
+ */
+enum bi_loop_site { BI_LOOP_PRE, BI_LOOP_POST, BI_LOOP_LATE };
+
+static unsigned
+bi_loop_cap(enum bi_loop_site site)
+{
+   unsigned cap[3] = {2, 1, 0};
+   const char *e = getenv("BI_LOOP_CAP");
+   if (e)
+      sscanf(e, "%u,%u,%u", &cap[0], &cap[1], &cap[2]);
+   return cap[site];
+}
+
 static void
-bi_optimize_loop(nir_shader *nir, unsigned arch, bool allow_copies)
+bi_optimize_loop(nir_shader *nir, unsigned arch, bool allow_copies, enum bi_loop_site site)
 {
    bool progress;
+   const unsigned cap = bi_loop_cap(site);
+   const bool log = getenv("BI_LOOP_LOG") != NULL;
+   const int64_t t0 = log ? os_time_get_nano() : 0;
+   unsigned rounds = 0;
 
    do {
       progress = false;
+      rounds++;
 
       NIR_PASS(progress, nir, nir_split_array_vars, nir_var_function_temp);
       NIR_PASS(progress, nir, nir_shrink_vec_array_vars, nir_var_function_temp);
@@ -575,7 +610,12 @@ bi_optimize_loop(nir_shader *nir, unsigned arch, bool allow_copies)
       NIR_PASS(progress, nir, nir_opt_loop_unroll);
       NIR_PASS(progress, nir, nir_opt_remove_phis);
       NIR_PASS(progress, nir, nir_opt_undef);
-   } while (progress);
+   } while (progress && (!cap || rounds < cap));
+
+   if (log)
+      fprintf(stderr, "bi loop: %s site %u rounds %u%s %.3f ms\n",
+              mesa_shader_stage_name(nir->info.stage), site, rounds,
+              progress ? " (capped)" : "", (os_time_get_nano() - t0) / 1e6);
 
    NIR_PASS(_, nir, nir_lower_undef_to_zero, NULL);
 
@@ -589,7 +629,7 @@ bi_optimize_late(nir_shader *nir, unsigned arch,
    bool use_kraid = bi_use_kraid(nir, arch);
 
    NIR_PASS(_, nir, nir_opt_shrink_stores, false /* shrink_image_store */);
-   bi_optimize_loop(nir, arch, false /* allow_copies */);
+   bi_optimize_loop(nir, arch, false /* allow_copies */, BI_LOOP_LATE);
 
    NIR_PASS(_, nir, nir_opt_shrink_vectors, false);
 
@@ -706,7 +746,7 @@ bifrost_preprocess_nir(nir_shader *nir, unsigned arch)
    /* Get rid of any global vars before we lower to scratch. */
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
 
-   bi_optimize_loop(nir, arch, true /* allow_copies */);
+   bi_optimize_loop(nir, arch, true /* allow_copies */, BI_LOOP_PRE);
 
    NIR_PASS(_, nir, nir_lower_var_copies);
 }
@@ -1369,7 +1409,7 @@ bifrost_postprocess_nir(nir_shader *nir,
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
    NIR_PASS(_, nir, nir_lower_phis_to_scalar, bi_vectorize_filter, &gpu_arch);
 
-   bi_optimize_loop(nir, gpu_arch, false /* allow_copies */);
+   bi_optimize_loop(nir, gpu_arch, false /* allow_copies */, BI_LOOP_POST);
 }
 
 static bool
