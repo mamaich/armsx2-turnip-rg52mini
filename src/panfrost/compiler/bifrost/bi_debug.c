@@ -35,6 +35,7 @@ static const struct debug_named_value bifrost_debug_options[] = {
    {"noloopflags", BIFROST_DBG_NOLOOPFLAGS, "Keep loop-carried comparisons of a counter with constants"},
    {"nomemcoalesce", BIFROST_DBG_NOMEMCOALESCE, "Give every spilled value a slot of its own"},
    {"nospillretry", BIFROST_DBG_NOSPILLRETRY, "Keep a spill to 8 registers fewer when LCRA has to spill more"},
+   {"nobufattr",  BIFROST_DBG_NOBUFATTR,  "Fetch texel buffers in fragment shaders with LEA_ATTR + LD_CVT"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

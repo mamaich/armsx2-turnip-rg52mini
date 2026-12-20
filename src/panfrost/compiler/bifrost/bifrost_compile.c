@@ -4244,6 +4244,106 @@ bi_cf_node_in_loop(nir_cf_node *node)
 }
 
 /*
+ * Fragment shaders on Bifrost: a texel buffer fetch, which bi_lower_txf_buf
+ * and lower_buf_image_access lower to LEA_ATTR + LD_CVT, becomes one
+ * LD_ATTR. LD_ATTR addresses the texel, loads and converts it in one
+ * message, as libmali fetches texel buffers; LEA_ATTR + LD_CVT take two
+ * messages, and the scheduler puts a DTSEL_IMM before LEA_ATTR for its
+ * table. Texel buffers are attributes of the primary attribute table, the
+ * one LD_ATTR reads without DTSEL_IMM (as vertex attributes are read). The
+ * register format stays AUTO, LEA_ATTR's auto32.
+ *
+ * LD_ATTR is a reorderable load, so only in shaders that write no memory,
+ * and never for coherent or volatile loads.
+ */
+static bool
+bi_fuse_buf_load_attr_instr(nir_builder *b, nir_intrinsic_instr *ld,
+                            UNUSED void *data)
+{
+   if (ld->intrinsic != nir_intrinsic_load_global_cvt_pan ||
+       ld->def.bit_size != 32 || nir_intrinsic_base(ld) != 0 ||
+       (nir_intrinsic_access(ld) & (ACCESS_COHERENT | ACCESS_VOLATILE)))
+      return false;
+
+   /* The conversion descriptor: component 2 of a LEA_ATTR of the primary
+    * attribute table, with no instance index */
+   nir_scalar icd = nir_scalar_chase_movs(nir_get_scalar(ld->src[1].ssa, 0));
+   if (!nir_scalar_is_intrinsic(icd) ||
+       nir_scalar_intrinsic_op(icd) != nir_intrinsic_lea_attr_pan ||
+       icd.comp != 2)
+      return false;
+
+   nir_intrinsic_instr *lea = nir_def_as_intrinsic(icd.def);
+   if (nir_intrinsic_src_type(lea) != 32 ||
+       nir_intrinsic_desc_set(lea) != BI_TABLE_ATTRIBUTE_1 ||
+       !nir_src_is_zero(lea->src[2]))
+      return false;
+
+   /* The address: components 0 and 1 of the same LEA_ATTR, packed */
+   nir_scalar addr = nir_scalar_chase_movs(nir_get_scalar(ld->src[0].ssa, 0));
+   if (!nir_scalar_is_alu(addr) ||
+       nir_scalar_alu_op(addr) != nir_op_pack_64_2x32)
+      return false;
+
+   nir_alu_instr *pack = nir_def_as_alu(addr.def);
+   for (unsigned c = 0; c < 2; ++c) {
+      nir_scalar s = nir_scalar_chase_movs(
+         nir_get_scalar(pack->src[0].src.ssa, pack->src[0].swizzle[c]));
+      if (s.def != &lea->def || s.comp != c)
+         return false;
+   }
+
+   /* Only the components read: libmali loads a vec2 table entry as v2 */
+   const unsigned nr =
+      MAX2(util_last_bit(nir_def_components_read(&ld->def)), 1);
+
+   b->cursor = nir_before_instr(&ld->instr);
+   nir_def *val =
+      nir_load_attr_pan(b, nr, 32, lea->src[1].ssa, lea->src[2].ssa,
+                        lea->src[0].ssa, .dest_type = 32);
+   /* Zeros for the rest (no undef: the backend emits none) */
+   nir_def_replace(&ld->def,
+                   nir_pad_vector_imm_int(b, val, 0, ld->def.num_components));
+   return true;
+}
+
+/* Stores and atomics, the lowered ones included (info.writes_memory knows
+ * no store_global_cvt_pan) */
+static bool
+bi_shader_writes_memory(nir_shader *nir)
+{
+   if (nir->info.writes_memory)
+      return true;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_store_global_cvt_pan ||
+                nir_intrinsic_writes_external_memory(intr))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+static bool
+bi_fuse_buf_load_attr(nir_shader *nir)
+{
+   if (bi_shader_writes_memory(nir))
+      return false;
+
+   bool progress = nir_shader_intrinsics_pass(nir, bi_fuse_buf_load_attr_instr,
+                                              nir_metadata_control_flow, NULL);
+   if (progress)
+      NIR_PASS(_, nir, nir_opt_dce);
+   return progress;
+}
+
+/*
  * Vertex shaders: attribute loads outside loops whose uses are inside
  * loops. Emulators that run a guest's shader program as a loop around a
  * dispatch on the program counter (Azahar's PICA vertex shaders) read the
@@ -4682,6 +4782,10 @@ bi_compile_variant_ra(nir_shader *nir, const struct pan_compile_inputs *inputs,
    if (ctx->stage == MESA_SHADER_VERTEX && ctx->arch <= 7 &&
        !(bifrost_debug & BIFROST_DBG_NOTREEREMAT))
       NIR_PASS(_, nir, bi_remat_trees);
+
+   if (ctx->stage == MESA_SHADER_FRAGMENT && ctx->arch <= 7 &&
+       !(bifrost_debug & BIFROST_DBG_NOBUFATTR))
+      NIR_PASS(_, nir, bi_fuse_buf_load_attr);
 
    /* If nothing is pushed, all UBOs need to be uploaded */
    ctx->ubo_mask = ~0;
