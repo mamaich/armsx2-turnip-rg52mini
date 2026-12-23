@@ -540,49 +540,56 @@ bi_optimize_loop(nir_shader *nir, unsigned arch, bool allow_copies, enum bi_loop
    const int64_t t0 = log ? os_time_get_nano() : 0;
    unsigned rounds = 0;
 
+   /* A pass that changed nothing is not run again until another pass changes the shader: with the
+    * same input it would change nothing again, so the result is the one of running them all. No
+    * pass is taken for idempotent. */
+   struct set *skip = _mesa_pointer_set_create(NULL);
+#define BI_LOOP_PASS(progress, pass, ...)                                                          \
+   NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, pass, ##__VA_ARGS__)
+
    do {
       progress = false;
       rounds++;
 
-      NIR_PASS(progress, nir, nir_split_array_vars, nir_var_function_temp);
-      NIR_PASS(progress, nir, nir_shrink_vec_array_vars, nir_var_function_temp);
-      NIR_PASS(progress, nir, nir_opt_deref);
+      BI_LOOP_PASS(progress, nir_split_array_vars, nir_var_function_temp);
+      BI_LOOP_PASS(progress, nir_shrink_vec_array_vars, nir_var_function_temp);
+      BI_LOOP_PASS(progress, nir_opt_deref);
 
-      NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
-      NIR_PASS(progress, nir, nir_lower_wrmasks);
+      BI_LOOP_PASS(progress, nir_lower_vars_to_ssa);
+      BI_LOOP_PASS(progress, nir_lower_wrmasks);
 
       if (allow_copies) {
          /* Only run this pass in the first call to bi_optimize_loop. Later
           * calls assume that we've lowered away any copy_deref instructions
           * and we don't want to introduce any more.
           */
-         NIR_PASS(progress, nir, nir_opt_find_array_copies);
+         BI_LOOP_PASS(progress, nir_opt_find_array_copies);
       }
 
-      NIR_PASS(progress, nir, nir_opt_copy_prop_vars);
-      NIR_PASS(progress, nir, nir_opt_dead_write_vars);
-      NIR_PASS(progress, nir, nir_opt_combine_stores, nir_var_all);
+      BI_LOOP_PASS(progress, nir_opt_copy_prop_vars);
+      BI_LOOP_PASS(progress, nir_opt_dead_write_vars);
+      BI_LOOP_PASS(progress, nir_opt_combine_stores, nir_var_all);
 
-      NIR_PASS(progress, nir, nir_lower_alu_width, bi_vectorize_filter, &arch);
-      NIR_PASS(progress, nir, nir_opt_vectorize, bi_vectorize_filter, &arch);
-      NIR_PASS(progress, nir, nir_opt_copy_prop);
-      NIR_PASS(progress, nir, nir_opt_dce);
-      NIR_PASS(progress, nir, nir_opt_cse);
+      BI_LOOP_PASS(progress, nir_lower_alu_width, bi_vectorize_filter, &arch);
+      BI_LOOP_PASS(progress, nir_opt_vectorize, bi_vectorize_filter, &arch);
+      BI_LOOP_PASS(progress, nir_opt_copy_prop);
+      BI_LOOP_PASS(progress, nir_opt_dce);
+      BI_LOOP_PASS(progress, nir_opt_cse);
 
       nir_opt_peephole_select_options peephole_select_options = {
          .limit = 64,
          .expensive_alu_ok = true,
       };
-      NIR_PASS(progress, nir, nir_opt_peephole_select,
+      BI_LOOP_PASS(progress, nir_opt_peephole_select,
                &peephole_select_options);
-      NIR_PASS(progress, nir, nir_opt_idiv_const, 8);
-      NIR_PASS(progress, nir, nir_opt_algebraic);
-      NIR_PASS(progress, nir, nir_opt_constant_folding);
+      BI_LOOP_PASS(progress, nir_opt_idiv_const, 8);
+      BI_LOOP_PASS(progress, nir_opt_algebraic);
+      BI_LOOP_PASS(progress, nir_opt_constant_folding);
 
-      NIR_PASS(progress, nir, nir_opt_dead_cf);
+      BI_LOOP_PASS(progress, nir_opt_dead_cf);
 
       bool loop_progress = false;
-      NIR_PASS(loop_progress, nir, nir_opt_loop);
+      BI_LOOP_PASS(loop_progress, nir_opt_loop);
       progress |= loop_progress;
 
       if (loop_progress) {
@@ -590,27 +597,30 @@ bi_optimize_loop(nir_shader *nir, unsigned arch, bool allow_copies, enum bi_loop
           * if we want any hope of nir_opt_if or nir_opt_loop_unroll to make
           * progress.
           */
-         NIR_PASS(progress, nir, nir_opt_copy_prop);
-         NIR_PASS(progress, nir, nir_opt_dce);
+         BI_LOOP_PASS(progress, nir_opt_copy_prop);
+         BI_LOOP_PASS(progress, nir_opt_dce);
       }
 
       /* XXX: On Bifrost (G52), this cause a failure on
        * "dEQP-VK.graphicsfuzz.spv-composite-phi" and is related to an unknown
        * scheduling issue */
       if (arch >= 9)
-         NIR_PASS(
-            progress, nir, nir_opt_if,
+         BI_LOOP_PASS(
+            progress, nir_opt_if,
             nir_opt_if_optimize_phi_true_false | nir_opt_if_avoid_64bit_phis);
       else if (!(bifrost_debug & BIFROST_DBG_NOFOLDIF))
-         NIR_PASS(progress, nir, bi_fold_known_conditions);
+         BI_LOOP_PASS(progress, bi_fold_known_conditions);
       if (arch < 9 && !(bifrost_debug & BIFROST_DBG_NOLOOPFLAGS))
-         NIR_PASS(progress, nir, bi_opt_loop_flag_phis);
+         BI_LOOP_PASS(progress, bi_opt_loop_flag_phis);
 
-      NIR_PASS(progress, nir, nir_opt_phi_to_bool);
-      NIR_PASS(progress, nir, nir_opt_loop_unroll);
-      NIR_PASS(progress, nir, nir_opt_remove_phis);
-      NIR_PASS(progress, nir, nir_opt_undef);
+      BI_LOOP_PASS(progress, nir_opt_phi_to_bool);
+      BI_LOOP_PASS(progress, nir_opt_loop_unroll);
+      BI_LOOP_PASS(progress, nir_opt_remove_phis);
+      BI_LOOP_PASS(progress, nir_opt_undef);
    } while (progress && (!cap || rounds < cap));
+
+#undef BI_LOOP_PASS
+   _mesa_set_destroy(skip, NULL);
 
    if (log)
       fprintf(stderr, "bi loop: %s site %u rounds %u%s %.3f ms\n",
